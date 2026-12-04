@@ -104,58 +104,122 @@ def charge_key(charge):
     return charge.get("payment_intent") or charge.get("id")
 
 
+PLATFORM_NAMES = {"Pickleball OpCo LLC": "PickleballBrackets"}
+MODULE_LABELS = {"Tourney": "Tournament registration"}
+
+
+def enrich_platform(charge, info):
+    """Payments routed to us by a Connect platform (PickleballBrackets).
+
+    These have no payment intent, checkout session, invoice, or billing details —
+    everything we know is on the charge itself: `description` ("Name - Event") and
+    the platform's `metadata` (Name, TourneyTitle, ModuleFor).
+    """
+    md = charge.get("metadata") or {}
+    desc = (charge.get("description") or "").strip()
+    name, _, title = desc.partition(" - ")
+    if not title:
+        name, title = "", desc
+    payer = md.get("Name") or name
+    title = md.get("TourneyTitle") or title
+    kind = MODULE_LABELS.get(md.get("ModuleFor"), md.get("ModuleFor") or "")
+    if title:
+        info["item"] = f"{kind} — {title}" if kind else title
+    if payer:
+        info["payer"] = payer
+    app = (charge.get("source") or {}).get("application_name") or ""
+    info["via"] = PLATFORM_NAMES.get(app, app) or "Partner platform"
+    info["fee"] = charge.get("application_fee_amount") or 0
+    return info
+
+
+def invoice_for(charge):
+    """Invoice id behind a charge. Newer Stripe API versions dropped `charge.invoice`,
+    so fall back to looking the payment intent up in invoice_payments."""
+    if charge.get("invoice"):
+        return charge["invoice"]
+    pi = charge.get("payment_intent")
+    if not pi:
+        return None
+    try:
+        rows = stripe_get("invoice_payments", limit=1,
+                          **{"payment[type]": "payment_intent",
+                             "payment[payment_intent]": pi}).get("data") or []
+        return rows[0].get("invoice") if rows else None
+    except Exception as e:
+        diag(f"invoice lookup {pi}: {e}")
+        return None
+
+
+def enrich_invoice(inv, info):
+    """Subscription / invoice charges: item, email, and payer name live on the INVOICE."""
+    try:
+        iv = stripe_get(f"invoices/{inv}")
+        names = [ln.get("description")
+                 for ln in ((iv.get("lines") or {}).get("data") or [])
+                 if ln.get("description")]
+        if names:
+            info["item"] = ", ".join(names)
+        if iv.get("customer_email"):
+            info["email"] = iv["customer_email"]
+        cname = iv.get("customer_name")
+        if cname:
+            if info["payer"] == "—":
+                info["payer"] = cname
+            elif cname != info["payer"]:
+                info["org"] = cname
+    except Exception as e:
+        diag(f"enrich invoice {inv}: {e}")
+
+
+def enrich_checkout(pi, info):
+    """Checkout / payment-link payments: item from the session's line items.
+    Returns False when the payment has no checkout session."""
+    sessions = (stripe_get("checkout/sessions", payment_intent=pi, limit=1)
+                .get("data") or [])
+    if not sessions:
+        return False
+    s = sessions[0]
+    cd = s.get("customer_details", {}) or {}
+    if cd.get("individual_name"):
+        info["payer"] = cd["individual_name"]
+    if cd.get("business_name") and cd["business_name"] != info["payer"]:
+        info["org"] = cd["business_name"]
+    info["email"] = cd.get("email") or info["email"]
+    items = (stripe_get(f"checkout/sessions/{s['id']}/line_items").get("data") or [])
+    names = [it.get("description") for it in items if it.get("description")]
+    if names:
+        info["item"] = ", ".join(names)
+    return True
+
+
 def enrich(charge):
     bd = charge.get("billing_details", {}) or {}
     info = {"item": "—", "payer": bd.get("name") or "—", "org": None,
             "email": bd.get("email") or charge.get("receipt_email") or "—",
-            "receipt": charge.get("receipt_url"),
+            "receipt": charge.get("receipt_url"), "via": None, "fee": 0,
             "method": (charge.get("payment_method_details", {}) or {}).get("type") or "—"}
-    # Subscription / invoice charges have NO checkout session — their item, email, and
-    # payer name live on the INVOICE instead. Without this branch they'd post with
-    # blank "Item:" and "Email:" fields.
-    inv = charge.get("invoice")
-    if inv:
-        try:
-            iv = stripe_get(f"invoices/{inv}")
-            names = [ln.get("description")
-                     for ln in ((iv.get("lines") or {}).get("data") or [])
-                     if ln.get("description")]
-            if names:
-                info["item"] = ", ".join(names)
-            if iv.get("customer_email"):
-                info["email"] = iv["customer_email"]
-            cname = iv.get("customer_name")
-            if cname:
-                if info["payer"] == "—":
-                    info["payer"] = cname
-                elif cname != info["payer"]:
-                    info["org"] = cname
-        except Exception as e:
-            diag(f"enrich invoice {inv}: {e}")
-        return info
+
+    if info["method"] == "stripe_account":
+        return enrich_platform(charge, info)
 
     pi = charge.get("payment_intent")
-    if not pi:
-        return info
-    try:
-        sessions = (stripe_get("checkout/sessions", payment_intent=pi, limit=1)
-                    .get("data") or [])
-        if not sessions:
-            diag(f"enrich {pi}: no checkout session")
-            return info
-        s = sessions[0]
-        cd = s.get("customer_details", {}) or {}
-        if cd.get("individual_name"):
-            info["payer"] = cd["individual_name"]
-        if cd.get("business_name") and cd["business_name"] != info["payer"]:
-            info["org"] = cd["business_name"]
-        info["email"] = cd.get("email") or info["email"]
-        items = (stripe_get(f"checkout/sessions/{s['id']}/line_items").get("data") or [])
-        names = [it.get("description") for it in items if it.get("description")]
-        if names:
-            info["item"] = ", ".join(names)
-    except Exception as e:
-        diag(f"enrich warning {pi}: {e}")
+    if charge.get("invoice"):
+        enrich_invoice(charge["invoice"], info)
+    elif pi:
+        try:
+            if not enrich_checkout(pi, info):
+                inv = invoice_for(charge)
+                if inv:
+                    enrich_invoice(inv, info)
+                else:
+                    diag(f"enrich {pi}: no checkout session or invoice")
+        except Exception as e:
+            diag(f"enrich warning {pi}: {e}")
+
+    # Last resort: whatever description Stripe has beats a blank "Item: —".
+    if info["item"] == "—" and (charge.get("description") or "").strip():
+        info["item"] = charge["description"].strip()
     return info
 
 
@@ -163,12 +227,18 @@ def build_message(charge, info, key):
     amount = (charge.get("amount", 0) or 0) / 100
     cur = (charge.get("currency", "") or "").upper()
     created = charge.get("created", 0)
-    method = {"link": "Stripe Link", "card": "Card"}.get(info["method"], str(info["method"]).title())
+    method = info["via"] or {"link": "Stripe Link", "card": "Card"}.get(
+        info["method"], str(info["method"]).replace("_", " ").title())
     frm = info["payer"] + (f"  ·  _{info['org']}_" if info["org"] else "")
     lines = [f":moneybag: *New payment received — ${amount:,.2f} {cur}*", "",
-             f"*Item:* {info['item']}", f"*From:* {frm}", f"*Email:* {info['email']}",
-             f"*Date:* <!date^{created}^{{date_long_pretty}} at {{time}}|payment received>",
-             f"*Method:* {method}"]
+             f"*Item:* {info['item']}", f"*From:* {frm}"]
+    if info["email"] != "—":
+        lines.append(f"*Email:* {info['email']}")
+    if info["fee"]:
+        fee = info["fee"] / 100
+        lines.append(f"*Net to us:* ${amount - fee:,.2f} after ${fee:,.2f} {method} fee")
+    lines += [f"*Date:* <!date^{created}^{{date_long_pretty}} at {{time}}|payment received>",
+              f"*Method:* {method}"]
     if info["receipt"]:
         lines.append(f"*Receipt:* <{info['receipt']}|View Stripe receipt>")
     lines += ["", f"_Ref {key}_"]
@@ -194,6 +264,7 @@ def main():
         # post ("Item: —") when the next real payment lands.
         for label, probe in [("checkout_sessions", lambda: stripe_get("checkout/sessions", limit=1)),
                              ("invoices", lambda: stripe_get("invoices", limit=1)),
+                             ("invoice_payments", lambda: stripe_get("invoice_payments", limit=1)),
                              ("slack_history", posted_keys)]:
             try:
                 probe()
