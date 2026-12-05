@@ -33,6 +33,14 @@ DEBUG = os.environ.get("ALERTS_DEBUG", "1") == "1"
 DRYRUN = os.environ.get("ALERTS_DRYRUN") == "1"
 
 STRIPE_KEY = os.environ.get("STRIPE_API_KEY", "")
+# Springs has more than one Stripe account. Each (label, key) pair is scanned;
+# the label is shown on the alert so it's clear which account the money landed in.
+# The PCOL account is the one Tenniscores league registrations pay into.
+ACCOUNTS = [(label, key) for label, key in (
+    (None, STRIPE_KEY),
+    ("PCOL (Tenniscores)", os.environ.get("STRIPE_API_KEY_PCOL", "")),
+) if key]
+_active_key = STRIPE_KEY
 SLACK_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "")
 
 
@@ -67,7 +75,13 @@ def stripe_get(path, **params):
     url = f"https://api.stripe.com/v1/{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
-    return _http(url, {"Authorization": f"Bearer {STRIPE_KEY}"})
+    return _http(url, {"Authorization": f"Bearer {_active_key}"})
+
+
+def use_account(key):
+    """Point stripe_get at one of the ACCOUNTS keys."""
+    global _active_key
+    _active_key = key
 
 
 def slack_call(method, payload):
@@ -198,6 +212,7 @@ def enrich(charge):
     info = {"item": "—", "payer": bd.get("name") or "—", "org": None,
             "email": bd.get("email") or charge.get("receipt_email") or "—",
             "receipt": charge.get("receipt_url"), "via": None, "fee": 0,
+            "account": charge.get("_account"),
             "method": (charge.get("payment_method_details", {}) or {}).get("type") or "—"}
 
     if info["method"] == "stripe_account":
@@ -237,6 +252,8 @@ def build_message(charge, info, key):
     if info["fee"]:
         fee = info["fee"] / 100
         lines.append(f"*Net to us:* ${amount - fee:,.2f} after ${fee:,.2f} {method} fee")
+    if info["account"]:
+        lines.append(f"*Account:* {info['account']}")
     lines += [f"*Date:* <!date^{created}^{{date_long_pretty}} at {{time}}|payment received>",
               f"*Method:* {method}"]
     if info["receipt"]:
@@ -252,29 +269,39 @@ def main():
         sys.exit(f"missing env: {', '.join(missing)}")
 
     cutoff = time.time() - LOOKBACK_HOURS * 3600
-    charges = stripe_get("charges", limit=CHARGE_SCAN).get("data") or []
-    succeeded = [c for c in charges
-                 if c.get("status") == "succeeded" and c.get("paid")
-                 and c.get("created", 0) >= cutoff]
-    diag(f"pulled {len(charges)} charges; {len(succeeded)} succeeded in window")
+    succeeded = []
+    for label, key in ACCOUNTS:
+        use_account(key)
+        charges = stripe_get("charges", limit=CHARGE_SCAN).get("data") or []
+        ok = [c for c in charges
+              if c.get("status") == "succeeded" and c.get("paid")
+              and c.get("created", 0) >= cutoff]
+        for c in ok:
+            c["_account"], c["_key"] = label, key
+        succeeded += ok
+        diag(f"[{label or 'main'}] pulled {len(charges)} charges; {len(ok)} succeeded in window")
 
     if DRYRUN:
         # Scope self-check: probe every endpoint the enrichers need, so a
         # mis-scoped restricted key surfaces here instead of as a degraded
         # post ("Item: —") when the next real payment lands.
-        for label, probe in [("checkout_sessions", lambda: stripe_get("checkout/sessions", limit=1)),
-                             ("invoices", lambda: stripe_get("invoices", limit=1)),
-                             ("invoice_payments", lambda: stripe_get("invoice_payments", limit=1)),
-                             ("slack_history", posted_keys)]:
+        probes = [("slack_history", posted_keys)]
+        for acct, key in ACCOUNTS:
+            for path in ("checkout/sessions", "invoices", "invoice_payments"):
+                probes.append((f"[{acct or 'main'}] {path}",
+                               lambda key=key, path=path: (use_account(key), stripe_get(path, limit=1))))
+        for label, probe in probes:
             try:
                 probe()
                 print(f"scope-check {label}: OK")
             except Exception as e:
                 print(f"scope-check {label}: FAILED — {e}")
         for c in succeeded:
+            use_account(c["_key"])
             info = enrich(c)
             diag(f"DRYRUN charge: key={charge_key(c)} amount=${(c.get('amount',0) or 0)/100:.2f} "
-                 f"payer={info['payer']!r} org={info['org']!r} item={info['item']!r}")
+                 f"account={info['account']!r} payer={info['payer']!r} org={info['org']!r} "
+                 f"item={info['item']!r}")
         print(f"DRYRUN: {len(succeeded)} succeeded charge(s); no posting")
         return
 
@@ -289,6 +316,7 @@ def main():
           f"already_posted={len(usable) - len(new)} new={len(new)}")
 
     for charge, key in sorted(new, key=lambda ck: ck[0].get("created", 0)):
+        use_account(charge["_key"])
         info = enrich(charge)
         slack_call("chat.postMessage", {"channel": CHANNEL,
                                         "text": build_message(charge, info, key),

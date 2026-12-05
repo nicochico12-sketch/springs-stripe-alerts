@@ -31,6 +31,7 @@ jobs:
       - name: Run payment alerts
         env:
           STRIPE_API_KEY: ${{ secrets.STRIPE_API_KEY }}
+          STRIPE_API_KEY_PCOL: ${{ secrets.STRIPE_API_KEY_PCOL }}  # optional 2nd account (Tenniscores/PCOL)
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           ALERTS_DRYRUN: ${{ inputs.dryrun == true && '1' || '' }}
         run: |
