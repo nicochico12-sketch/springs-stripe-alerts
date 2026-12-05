@@ -207,6 +207,23 @@ def enrich_checkout(pi, info):
     return True
 
 
+def enrich_customer(charge, info):
+    """Fill a blank payer/email from the Stripe customer record. Tenniscores (PCOL)
+    puts the player there rather than on the payment. Needs Customers: Read on the
+    key; without it this quietly does nothing."""
+    cus = charge.get("customer")
+    if not cus or (info["payer"] != "—" and info["email"] != "—"):
+        return
+    try:
+        c = stripe_get(f"customers/{cus}")
+        if info["payer"] == "—" and c.get("name"):
+            info["payer"] = c["name"]
+        if info["email"] == "—" and c.get("email"):
+            info["email"] = c["email"]
+    except Exception as e:
+        diag(f"customer lookup {cus}: {e}")
+
+
 def enrich(charge):
     bd = charge.get("billing_details", {}) or {}
     info = {"item": "—", "payer": bd.get("name") or "—", "org": None,
@@ -231,6 +248,8 @@ def enrich(charge):
                     diag(f"enrich {pi}: no checkout session or invoice")
         except Exception as e:
             diag(f"enrich warning {pi}: {e}")
+
+    enrich_customer(charge, info)
 
     # Last resort: whatever description Stripe has beats a blank "Item: —".
     if info["item"] == "—" and (charge.get("description") or "").strip():
@@ -296,12 +315,19 @@ def main():
                 print(f"scope-check {label}: OK")
             except Exception as e:
                 print(f"scope-check {label}: FAILED — {e}")
+        for acct, key in ACCOUNTS:   # optional: only used to fill a blank payer/email
+            use_account(key)
+            try:
+                stripe_get("customers", limit=1)
+                print(f"scope-check [{acct or 'main'}] customers (optional): OK")
+            except Exception:
+                print(f"scope-check [{acct or 'main'}] customers (optional): not granted")
         for c in succeeded:
             use_account(c["_key"])
             info = enrich(c)
             diag(f"DRYRUN charge: key={charge_key(c)} amount=${(c.get('amount',0) or 0)/100:.2f} "
-                 f"account={info['account']!r} payer={info['payer']!r} org={info['org']!r} "
-                 f"item={info['item']!r}")
+                 f"account={info['account']!r} payer={'yes' if info['payer'] != '—' else 'MISSING'} "
+                 f"email={'yes' if info['email'] != '—' else 'MISSING'} item={info['item']!r}")
         print(f"DRYRUN: {len(succeeded)} succeeded charge(s); no posting")
         return
 
@@ -321,7 +347,8 @@ def main():
         slack_call("chat.postMessage", {"channel": CHANNEL,
                                         "text": build_message(charge, info, key),
                                         "unfurl_links": False, "unfurl_media": False})
-        print(f"posted ${(charge.get('amount', 0) or 0) / 100:.2f} {info['payer']} / {info['item']}")
+        # Public repo = public logs: no payer names or emails here.
+        print(f"posted ${(charge.get('amount', 0) or 0) / 100:.2f} {key} / {info['item']}")
     if not new:
         print("nothing new to post.")
 
